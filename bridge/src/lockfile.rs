@@ -58,11 +58,17 @@ pub fn editor_pid() -> u32 {
 /// sibling gets SIGUSR1: it tells its plugin it was superseded, removes its
 /// own lock file and exits. We remove the lock file too, so `/ide` never
 /// lists it in the meantime. Only lock files carrying `editorPid` are
-/// considered, so bridges too old to handle SIGUSR1 are left alone. Returns
+/// considered, so bridges too old to handle SIGUSR1 are left alone. A pid is
+/// signalled only while it is still a child of the editor: a bridge killed
+/// with SIGKILL leaves its lock file behind, and the pid in it may since
+/// belong to an unrelated process, which SIGUSR1 would terminate. Returns
 /// the pids signalled.
 pub fn retire_siblings(dir: &Path) -> Vec<u32> {
+    retire_siblings_of(dir, editor_pid())
+}
+
+fn retire_siblings_of(dir: &Path, editor: u32) -> Vec<u32> {
     let me = std::process::id();
-    let editor = editor_pid();
     let mut retired = Vec::new();
     // pid 1 means we were orphaned: every orphan would look like a sibling.
     if editor <= 1 {
@@ -84,7 +90,7 @@ pub fn retire_siblings(dir: &Path) -> Vec<u32> {
         if owner != editor || pid == me {
             continue;
         }
-        if process_alive(pid) {
+        if process_alive(pid) && parent_of(pid) == Some(editor) {
             supersede(pid);
             retired.push(pid);
         }
@@ -102,6 +108,31 @@ fn supersede(pid: u32) {
 
 #[cfg(not(unix))]
 fn supersede(_pid: u32) {}
+
+/// The parent pid of `pid`, or None when it can't be read (gone, or no
+/// way to ask), which callers treat as "not ours".
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    // Field 4 of /proc/<pid>/stat. The command name (field 2) is in parens
+    // and may itself contain spaces or parens, so split after the last ')'.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parent_of(pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(not(unix))]
+fn parent_of(_pid: u32) -> Option<u32> {
+    None
+}
 
 pub fn remove(dir: &Path, port: u16) {
     let _ = std::fs::remove_file(path_for(dir, port));
@@ -179,7 +210,8 @@ mod tests {
     fn retire_siblings_signals_only_bridges_of_our_editor() {
         let dir = std::env::temp_dir().join(format!("mokh-retire-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let editor = editor_pid();
+        // The test process plays the editor, so the sibling is its child.
+        let editor = std::process::id();
         // A live sibling from our editor (a child we can signal and reap).
         let mut sibling = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         std::fs::write(
@@ -197,8 +229,15 @@ mod tests {
         write(&dir, 50013, "Helix", "a", &[]).unwrap();
         // An old-format lock without editorPid: untouched.
         std::fs::write(dir.join("50014.lock"), r#"{"pid": 1}"#).unwrap();
+        // A stale lock of ours whose pid now belongs to a live process that
+        // isn't our child (pid reuse after SIGKILL): not signalled, removed.
+        std::fs::write(
+            dir.join("50015.lock"),
+            serde_json::to_vec(&json!({"pid": 1, "editorPid": editor})).unwrap(),
+        )
+        .unwrap();
 
-        let retired = retire_siblings(&dir);
+        let retired = retire_siblings_of(&dir, editor);
 
         assert_eq!(retired, vec![sibling.id()]);
         assert!(!sibling.wait().unwrap().success());
@@ -206,6 +245,7 @@ mod tests {
         assert!(path_for(&dir, 50012).exists());
         assert!(path_for(&dir, 50013).exists());
         assert!(path_for(&dir, 50014).exists());
+        assert!(!path_for(&dir, 50015).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -67,6 +67,9 @@
 ;;;; state
 
 (define *child* #f)
+;; Bumped on every mokh-start, so a reader thread outliving its bridge
+;; (stop, then start again) can't clear the new bridge's state.
+(define *generation* 0)
 (define *to-bridge* #f)
 (define *port* #f)
 (define *connections* 0)
@@ -726,23 +729,31 @@
 (define (superseded? msg)
   (equal? (json-string msg 'method) "superseded"))
 
-(define (reader-loop port)
+;; Reap the bridge once its stdout is done, from this thread: nothing else
+;; waits on it, so it would otherwise stay a zombie until hx exits. Safe in
+;; both exit paths, since it touches only the child, never the editor.
+(define (reap! child)
+  (with-handler (lambda (e) void) (wait child)))
+
+(define (reader-loop port child generation)
   (let loop ()
     (define line (read-line-from-port port))
     (if (eof-object? line)
-        (hx.with-context on-bridge-exit)
+        (begin
+          (reap! child)
+          (hx.with-context (lambda () (on-bridge-exit generation))))
         (let* ([trimmed (trim line)]
                [msg (and (not (equal? trimmed ""))
                          (with-handler (lambda (e) #f) (string->jsexpr trimmed)))])
           (cond
-            [(and msg (superseded? msg)) void]
+            [(and msg (superseded? msg)) (reap! child)]
             [else
              (when msg
                (hx.with-context (lambda () (handle-message msg))))
              (loop)])))))
 
-(define (on-bridge-exit)
-  (when *child*
+(define (on-bridge-exit generation)
+  (when (and *child* (= generation *generation*))
     (set! *child* #f)
     (set! *to-bridge* #f)
     (set! *connections* 0)
@@ -769,10 +780,12 @@
               (set! *session-dir* (string-append *diff-root* "/" (number->string (current-milliseconds))))
               (ensure-dir! *session-dir*)
               (set! *child* child)
+              (set! *generation* (+ *generation* 1))
               (set! *to-bridge* (child-stdin child))
               (set! *connections* 0)
-              (let ([out (child-stdout child)])
-                (spawn-native-thread (lambda () (reader-loop out))))
+              (let ([out (child-stdout child)]
+                    [generation *generation*])
+                (spawn-native-thread (lambda () (reader-loop out child generation))))
               (status "mokh: starting bridge..."))))))
 
 ;;@doc
@@ -782,11 +795,14 @@
       (status "mokh: not running")
       (begin
         (for-each (lambda (tab) (close-diff! tab)) (hash-keys->list *diffs*))
+        ;; `shutdown`, then EOF on its stdin: either ends the bridge, and the
+        ;; reader thread reaps it. Not `kill`: Steel's kill gives up the child
+        ;; handle without waiting, which leaves a zombie behind.
         (notify! "shutdown" (hash))
-        (let ([child *child*])
+        (let ([to-bridge *to-bridge*])
           (set! *child* #f)
           (set! *to-bridge* #f)
-          (kill child))
+          (with-handler (lambda (e) void) (close-output-port to-bridge)))
         (set! *connections* 0)
         (status "mokh: stopped"))))
 
